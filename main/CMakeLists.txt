@@ -3,6 +3,7 @@ idf_component_register(
         "main.c"
         "st7735.c"
         "a4988.c"
+        "hx711.c"
     INCLUDE_DIRS 
         "include"
 )
