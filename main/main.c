@@ -13,6 +13,8 @@
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "nvs_flash.h"
+#include "nvs.h" // [NVS] Leitura e gravação do menu
+#include "esp_err.h"
 #include "esp_http_server.h"
 
 // Drivers dos Periféricos Locais
@@ -26,17 +28,26 @@
 #define PIN_BTN_DIR     21
 #define PIN_BALANCA     23
 
-#define PIN_DISP_SCK    18 // 2
-#define PIN_DISP_MOSI   22 // 3
+// VCC
+// GND
 #define PIN_DISP_CS     5 // 6
-#define PIN_DISP_DC     2 // 4 (A0)?
 #define PIN_DISP_RST    4 // 5
+#define PIN_DISP_DC     2 // 4 (A0)?
+#define PIN_DISP_MOSI   22 // 3
+#define PIN_DISP_SCK    18 // 2
+// #define PIN_DISP_CS     32
+// #define PIN_DISP_RST    33
+// #define PIN_DISP_DC     14
+// #define PIN_DISP_MOSI   22
+// #define PIN_DISP_SCK    18
+// LED
 
 #define PIN_M1_STEP     26
 #define PIN_M1_DIR      25
 #define PIN_M1_EN       27
 
 #define PIN_M2_STEP     14
+// #define PIN_M2_STEP     4
 #define PIN_M2_DIR      12 
 #define PIN_M2_EN       13 
 
@@ -102,12 +113,110 @@ uint32_t millis(void) {
     return (uint32_t)(esp_timer_get_time() / 1000);
 }
 
+// ==========================================
+// [NVS] PERSISTÊNCIA DO MENU NA FLASH
+// ==========================================
+// Chamar com o mutex já adquirido ou antes de iniciar o servidor Web.
+// Formato do blob: 1 byte (quantidade) + vetor de Produto.
+esp_err_t salvar_menu_nvs(Menu *m) {
+    nvs_handle_t memoria;
+    esp_err_t erro = nvs_open("vending", NVS_READWRITE, &memoria);
+    if (erro != ESP_OK) {
+        printf("Erro ao abrir NVS: %s\n", esp_err_to_name(erro));
+        return erro;
+    }
+
+    size_t tamanho = 1 + m->total_produtos * sizeof(Produto);
+    uint8_t *dados = malloc(tamanho);
+    if (dados == NULL) {
+        nvs_close(memoria);
+        printf("Sem memoria para salvar menu\n");
+        return ESP_ERR_NO_MEM;
+    }
+
+    dados[0] = m->total_produtos;
+    if (m->total_produtos > 0) {
+        memcpy(dados + 1, m->produtos, tamanho - 1);
+    }
+
+    erro = nvs_set_blob(memoria, "menu", dados, tamanho);
+    if (erro == ESP_OK) {
+        erro = nvs_commit(memoria);
+    }
+
+    free(dados);
+    nvs_close(memoria);
+
+    if (erro != ESP_OK) {
+        printf("Erro ao salvar menu: %s\n", esp_err_to_name(erro));
+    }
+    return erro;
+}
+
+// Chamar durante a inicialização, antes de iniciar o servidor Web.
+esp_err_t carregar_menu_nvs(Menu *m) {
+    nvs_handle_t memoria;
+    esp_err_t erro = nvs_open("vending", NVS_READONLY, &memoria);
+    if (erro != ESP_OK) {
+        return erro;
+    }
+
+    size_t tamanho = 0;
+    erro = nvs_get_blob(memoria, "menu", NULL, &tamanho);
+    if (erro != ESP_OK) {
+        nvs_close(memoria);
+        return erro;
+    }
+
+    if (tamanho < 1 || tamanho > 1 + 255 * sizeof(Produto)) {
+        nvs_close(memoria);
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    uint8_t *dados = malloc(tamanho);
+    if (dados == NULL) {
+        nvs_close(memoria);
+        return ESP_ERR_NO_MEM;
+    }
+
+    erro = nvs_get_blob(memoria, "menu", dados, &tamanho);
+    nvs_close(memoria);
+    if (erro != ESP_OK) {
+        free(dados);
+        return erro;
+    }
+    
+    if (tamanho < 1 || tamanho != 1 + dados[0] * sizeof(Produto)) {
+        free(dados);
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    Produto *produtos = NULL;
+    if (dados[0] > 0) {
+        produtos = malloc(tamanho - 1);
+        if (produtos == NULL) {
+            free(dados);
+            return ESP_ERR_NO_MEM;
+        }
+        memcpy(produtos, dados + 1, tamanho - 1);
+    }
+
+    free(m->produtos);
+    m->produtos = produtos;
+    m->total_produtos = dados[0];
+    m->selecionado = 0;
+    free(dados);
+
+    return ESP_OK;
+}
+
 void inicializar_menu_dinamico(Menu *m) {
     xSemaphoreTake(mutex_menu, portMAX_DELAY); // Tranca a porta (Bloqueia outros acessos)
 
     m->total_produtos = 3;
     // Reserva espaço na RAM para 3 structs Produto
     m->produtos = (Produto *)malloc(m->total_produtos * sizeof(Produto));
+    ESP_ERROR_CHECK(m->produtos != NULL ? ESP_OK : ESP_ERR_NO_MEM);
 
     Produto padrao[] = {
         {.id = 1, .nome = "Castanhas",  .preco_centavos = 700, .estoque = 5, .motor_id = 1},
@@ -135,6 +244,7 @@ void adicionar_produto(Menu *m, const char *nome, uint16_t preco, uint8_t estoqu
     m->produtos[idx].estoque = estoque;
     m->produtos[idx].motor_id = motor_id;
 
+    salvar_menu_nvs(m); // [NVS] Salva após adicionar
     atualizar_tela = true; // Força redesenhar o ST7735 para mostrar o novo produto
     xSemaphoreGive(mutex_menu);
 }
@@ -158,10 +268,13 @@ void remover_produto(Menu *m, uint8_t index) {
     m->produtos = (Produto *)realloc(m->produtos, m->total_produtos * sizeof(Produto));
 
     // Ajusta a seleção atual se o último item tiver sido apagado
-    if (m->selecionado >= m->total_produtos && m->total_produtos > 0) {
+    if (m->total_produtos == 0) {
+        m->selecionado = 0;
+    } else if (m->selecionado >= m->total_produtos) {
         m->selecionado = m->total_produtos - 1;
     }
 
+    salvar_menu_nvs(m); // [NVS] Salva após remover
     atualizar_tela = true;
     xSemaphoreGive(mutex_menu);
 }
@@ -210,6 +323,12 @@ void desenhar_tela(st7735_t *dev, EstadoMaquina estado, Menu *m) {
         st7735_draw_string(dev, 10, 5, "PROCESSANDO", COLOR_WHITE);
         st7735_draw_string(dev, 10, 35, "Entregando...", COLOR_CREAM);
         st7735_draw_string(dev, 10, 55, m->produtos[m->selecionado].nome, COLOR_AMBER);
+        
+        // remover
+        // xSemaphoreTake(mutex_menu, portMAX_DELAY);
+        // meu_menu.produtos[meu_menu.selecionado].estoque--;
+        // salvar_menu_nvs(&meu_menu);
+        // xSemaphoreGive(mutex_menu);
     }
     else if (estado == ESTADO_LIBERANDO_RETIRADA) {
         st7735_fill_rect(dev, 0, 0, 128, 20, COLOR_GREEN);
@@ -382,18 +501,21 @@ EventoBotao ler_botoes() {
 // FUNÇÃO PRINCIPAL (Super Loop)
 // ==========================================
 void app_main(void) {
-    // 1. Inicializa subsistema Flash NVS (Requisitado pelo Wi-Fi)
-    esp_err_t ret = nvs_flash_init();
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        nvs_flash_init();
-    }
+    // 1. Inicializa subsistema Flash NVS (Wi-Fi e menu)
+    // [NVS] Não apaga a partição automaticamente em caso de erro.
+    ESP_ERROR_CHECK(nvs_flash_init());
 
     // 2. Cria o Mutex de proteção de dados
     mutex_menu = xSemaphoreCreateMutex();
 
-    // 3. Inicializa o menu dinâmico na RAM Heap
-    inicializar_menu_dinamico(&meu_menu);
+    // 3. [NVS] Recupera o menu salvo ou cria o menu padrão
+    esp_err_t ret = carregar_menu_nvs(&meu_menu);
+    if (ret == ESP_ERR_NVS_NOT_FOUND) {
+        inicializar_menu_dinamico(&meu_menu);
+        ESP_ERROR_CHECK(salvar_menu_nvs(&meu_menu));
+    } else {
+        ESP_ERROR_CHECK(ret);
+    }
 
     // 4. Configuração de Hardware dos Pinos
     gpio_set_direction(PIN_BTN_DIR, GPIO_MODE_INPUT);
@@ -405,8 +527,8 @@ void app_main(void) {
     gpio_set_pull_mode(PIN_BALANCA, GPIO_PULLUP_ONLY);
 
     st7735_init(&display, SPI2_HOST, PIN_DISP_SCK, PIN_DISP_MOSI, PIN_DISP_CS, PIN_DISP_DC, PIN_DISP_RST);
-    a4988_init(&motor_p1, PIN_M1_STEP, PIN_M1_DIR, PIN_M1_EN, 13000);
-    a4988_init(&motor_p2, PIN_M2_STEP, PIN_M2_DIR, PIN_M2_EN, 13000);
+    a4988_init(&motor_p1, PIN_M1_STEP, PIN_M1_DIR, PIN_M1_EN, 15000);
+    a4988_init(&motor_p2, PIN_M2_STEP, PIN_M2_DIR, PIN_M2_EN, 15000);
 
     // 5. [NOVO] Inicia o Wi-Fi e o Servidor Web
     wifi_init_softap();
@@ -456,9 +578,9 @@ void app_main(void) {
                 xSemaphoreGive(mutex_menu);
 
                 if (motor_id == 1) {
-                    a4988_step(&motor_p1, 6, A4988_DIR_HOR);
+                    a4988_step(&motor_p1, 3, A4988_DIR_HOR);
                 } else {
-                    a4988_step(&motor_p2, 6, A4988_DIR_HOR);
+                    a4988_step(&motor_p2, 3, A4988_DIR_HOR);
                 }
 
                 // Condição de Sucesso: Produto caiu na balança
@@ -468,6 +590,7 @@ void app_main(void) {
 
                     xSemaphoreTake(mutex_menu, portMAX_DELAY);
                     meu_menu.produtos[meu_menu.selecionado].estoque--;
+                    salvar_menu_nvs(&meu_menu); // [NVS] Salva o estoque atualizado
                     xSemaphoreGive(mutex_menu);
 
                     estado_atual = ESTADO_LIBERANDO_RETIRADA;
