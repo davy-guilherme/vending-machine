@@ -64,13 +64,14 @@ balanca_t balanca;
 #define PIN_M2_EN       33 // 13
 
 #define DEBOUNCE_MS     250
-#define TIMEOUT_MOTOR   10000 // 10 segundos máximo para o motor girar
+#define TIMEOUT_MOTOR   15000 // 15 segundos máximo para o motor girar
 
 // ==========================================
 // ESTRUTURAS DE DADOS
 // ==========================================
 typedef enum {
     ESTADO_ESCOLHER_PRODUTO,
+    ESTADO_CONFIRMAR_COMPRA,
     ESTADO_DISPENSANDO,
     ESTADO_LIBERANDO_RETIRADA,
     ESTADO_AGRADECER,
@@ -331,6 +332,21 @@ void desenhar_tela(st7735_t *dev, EstadoMaquina estado, Menu *m) {
         }
         desenhar_rodape_botoes(dev, "MUDAR", "ENTRA");
     } 
+    else if (estado == ESTADO_CONFIRMAR_COMPRA) {
+        Produto *produto = &m->produtos[m->selecionado];
+        char preco[20];
+
+        snprintf(preco, sizeof(preco), "R$ %u,%02u",
+                 (unsigned)(produto->preco_centavos / 100),
+                 (unsigned)(produto->preco_centavos % 100));
+
+        st7735_fill_rect(dev, 0, 0, 128, 20, COLOR_MOSS_GREEN);
+        st7735_draw_string(dev, 10, 5, "CONFIRMAR", COLOR_CREAM);
+        st7735_draw_string(dev, 5, 40, produto->nome, COLOR_WHITE);
+        st7735_draw_string(dev, 10, 65, preco, COLOR_AMBER);
+        st7735_draw_string(dev, 5, 100, "Confirma a compra?", COLOR_CREAM);
+        desenhar_rodape_botoes(dev, "VOLTAR", "COMPRAR");
+    }
     else if (estado == ESTADO_DISPENSANDO) {
         st7735_fill_rect(dev, 0, 0, 128, 20, COLOR_ORANGE_WARM);
         st7735_draw_string(dev, 10, 5, "PROCESSANDO", COLOR_WHITE);
@@ -487,14 +503,24 @@ void wifi_init_softap(void) {
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
 
+    // wifi_config_t wifi_config = {
+    //     .ap = {
+    //         .ssid = "Vending-Config",
+    //         .ssid_len = strlen("Vending-Config"),
+    //         .channel = 1,
+    //         .password = "",
+    //         .max_connection = 4,
+    //         .authmode = WIFI_AUTH_OPEN
+    //     },
+    // };
     wifi_config_t wifi_config = {
         .ap = {
             .ssid = "Vending-Config",
             .ssid_len = strlen("Vending-Config"),
             .channel = 1,
-            .password = "",
+            .password = "v@123456",
             .max_connection = 4,
-            .authmode = WIFI_AUTH_OPEN
+            .authmode = WIFI_AUTH_WPA2_PSK
         },
     };
 
@@ -590,8 +616,8 @@ void app_main(void) {
     gpio_set_pull_mode(PIN_BTN_ESQ, GPIO_PULLUP_ONLY);
 
     st7735_init(&display, SPI2_HOST, PIN_DISP_SCK, PIN_DISP_MOSI, PIN_DISP_CS, PIN_DISP_DC, PIN_DISP_RST);
-    a4988_init(&motor_p1, PIN_M1_STEP, PIN_M1_DIR, PIN_M1_EN, 15000);
-    a4988_init(&motor_p2, PIN_M2_STEP, PIN_M2_DIR, PIN_M2_EN, 15000);
+    a4988_init(&motor_p1, PIN_M1_STEP, PIN_M1_DIR, PIN_M1_EN, 12000);
+    a4988_init(&motor_p2, PIN_M2_STEP, PIN_M2_DIR, PIN_M2_EN, 12000);
 
     a4988_disable(&motor_p1);
     a4988_disable(&motor_p2);
@@ -613,11 +639,20 @@ void app_main(void) {
     float peso = 0.0f;
     bool peso_valido = false;
     uint32_t ultima_leitura = 0;
+    bool aguardar_soltar_botoes = false;
 
     // 6. Loop Principal (Máquina de Estados Não-Bloqueante)
     while (1) {
         uint32_t agora = millis();
         EventoBotao evt = ler_botoes();
+
+        if (aguardar_soltar_botoes) {
+            evt = EVT_NENHUM;
+            if (gpio_get_level(PIN_BTN_ESQ) == 1 &&
+                gpio_get_level(PIN_BTN_DIR) == 1) {
+                aguardar_soltar_botoes = false;
+            }
+        }
         
         if (atualizar_tela) {
             desenhar_tela(&display, estado_atual, &meu_menu);
@@ -646,19 +681,39 @@ void app_main(void) {
                 else if (evt == EVT_BOTAO_DIR) {
                     xSemaphoreTake(mutex_menu, portMAX_DELAY);
                     if (meu_menu.total_produtos > 0 && meu_menu.produtos[meu_menu.selecionado].estoque > 0) {
-                        // So inicia com uma leitura recente e a bandeja vazia.
-                        if (peso_valido &&
-                            agora - ultima_leitura < TIMEOUT_BALANCA &&
-                            peso >= -PESO_VAZIO && peso <= PESO_VAZIO) {
-                            venda_em_andamento = true;
-                            estado_atual = ESTADO_DISPENSANDO;
-                            tempo_estado_atual = agora;
-                            atualizar_tela = true;
-                        } else {
-                            printf("Balanca ocupada ou indisponivel.\n");
-                        }
+                        venda_em_andamento = true;
+                        estado_atual = ESTADO_CONFIRMAR_COMPRA;
+                        tempo_estado_atual = agora;
+                        atualizar_tela = true;
+                        aguardar_soltar_botoes = true;
                     }
                     xSemaphoreGive(mutex_menu);
+                }
+                break;
+
+            case ESTADO_CONFIRMAR_COMPRA:
+                if (evt == EVT_BOTAO_ESQ) {
+                    xSemaphoreTake(mutex_menu, portMAX_DELAY);
+                    venda_em_andamento = false;
+                    xSemaphoreGive(mutex_menu);
+
+                    estado_atual = ESTADO_ESCOLHER_PRODUTO;
+                    tempo_estado_atual = agora;
+                    atualizar_tela = true;
+                    aguardar_soltar_botoes = true;
+                }
+                else if (evt == EVT_BOTAO_DIR) {
+                    // So inicia com uma leitura recente e a bandeja vazia.
+                    if (peso_valido &&
+                        agora - ultima_leitura < TIMEOUT_BALANCA &&
+                        peso >= -PESO_VAZIO && peso <= PESO_VAZIO) {
+                        estado_atual = ESTADO_DISPENSANDO;
+                        tempo_estado_atual = agora;
+                        atualizar_tela = true;
+                        aguardar_soltar_botoes = true;
+                    } else {
+                        printf("Balanca ocupada ou indisponivel.\n");
+                    }
                 }
                 break;
 
@@ -715,8 +770,18 @@ void app_main(void) {
                 break;
             }
 
+            // case ESTADO_LIBERANDO_RETIRADA:
+            //     if (agora - tempo_estado_atual > 4000) {
+            //         estado_atual = ESTADO_AGRADECER;
+            //         tempo_estado_atual = agora;
+            //         atualizar_tela = true;
+            //     }
+            //     break;
             case ESTADO_LIBERANDO_RETIRADA:
-                if (agora - tempo_estado_atual > 4000) {
+                if (nova_leitura &&
+                    peso >= -PESO_VAZIO &&
+                    peso <= PESO_VAZIO) {
+
                     estado_atual = ESTADO_AGRADECER;
                     tempo_estado_atual = agora;
                     atualizar_tela = true;
